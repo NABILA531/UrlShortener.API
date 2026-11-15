@@ -1,5 +1,6 @@
 ﻿
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.IdentityModel.Tokens;
 using StackExchange.Redis;
 using System.IdentityModel.Tokens.Jwt;
@@ -15,9 +16,9 @@ namespace UrlShortener.API.Controllers;
 [Route("api/[controller]")]
 public class AuthController : ControllerBase
 {
-
     private readonly IConnectionMultiplexer _redis;
     private readonly string _jwtKey;
+    private readonly PasswordHasher<User> _passwordHasher = new();
 
     public AuthController(
         IConnectionMultiplexer redis,
@@ -30,16 +31,18 @@ public class AuthController : ControllerBase
                 "JWT key is not configured.");
     }
 
-
+   
 
     [HttpPost("register")]
-    public async Task<IActionResult> Register([FromBody] RegisterRequest request)
+    public async Task<IActionResult> Register(
+        [FromBody] RegisterRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Username) ||
             string.IsNullOrWhiteSpace(request.Email) ||
             string.IsNullOrWhiteSpace(request.Password))
         {
-            return BadRequest("Username, email and password are required.");
+            return BadRequest(
+                "Username, email and password are required.");
         }
 
         var database = _redis.GetDatabase();
@@ -51,16 +54,19 @@ public class AuthController : ControllerBase
 
         if (!existingUser.IsNullOrEmpty)
         {
-            return Conflict("A user with this email already exists.");
+            return Conflict(
+                "A user with this email already exists.");
         }
 
         var user = new User
         {
             Id = Guid.NewGuid().ToString(),
             Username = request.Username.Trim(),
-            Email = email,
-            PasswordHash = HashPassword(request.Password)
+            Email = email
         };
+
+        user.PasswordHash = _passwordHasher.HashPassword(
+            user, request.Password);
 
         var userJson = JsonSerializer.Serialize(user);
 
@@ -76,10 +82,9 @@ public class AuthController : ControllerBase
         });
     }
 
-
-
     [HttpPost("login")]
-    public async Task<IActionResult> Login([FromBody] LoginRequest request)
+    public async Task<IActionResult> Login(
+        [FromBody] LoginRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Email) ||
             string.IsNullOrWhiteSpace(request.Password))
@@ -99,25 +104,75 @@ public class AuthController : ControllerBase
             return Unauthorized("Invalid email or password.");
         }
 
-        var userJson = await database.StringGetAsync($"user:{userId}");
+        var userJson = await database.StringGetAsync(
+            $"user:{userId}");
 
         if (userJson.IsNullOrEmpty)
         {
             return Unauthorized("Invalid email or password.");
         }
 
-        var user = JsonSerializer.Deserialize<User>(userJson.ToString());
+        var user = JsonSerializer.Deserialize<User>(
+            userJson.ToString());
 
         if (user == null)
         {
             return Unauthorized("Invalid email or password.");
         }
 
-        var hashedPassword = HashPassword(request.Password);
+        bool isLegacyPassword = user.PasswordHash.Length == 44;
 
-        if (user.PasswordHash != hashedPassword)
+        if (isLegacyPassword)
         {
-            return Unauthorized("Invalid email or password.");
+          
+            var oldHash = HashLegacyPassword(request.Password);
+
+            var storedBytes = Encoding.UTF8.GetBytes(
+                user.PasswordHash);
+
+            var oldHashBytes = Encoding.UTF8.GetBytes(oldHash);
+
+            bool isValid = CryptographicOperations.FixedTimeEquals(
+                storedBytes, oldHashBytes);
+
+            if (!isValid)
+            {
+                return Unauthorized("Invalid email or password.");
+            }
+
+           
+            user.PasswordHash = _passwordHasher.HashPassword(
+                user, request.Password);
+
+            await database.StringSetAsync(
+                $"user:{user.Id}",
+                JsonSerializer.Serialize(user));
+        }
+        else
+        {
+  
+            var verificationResult =
+                _passwordHasher.VerifyHashedPassword(
+                    user,
+                    user.PasswordHash,
+                    request.Password);
+
+            if (verificationResult ==
+                PasswordVerificationResult.Failed)
+            {
+                return Unauthorized("Invalid email or password.");
+            }
+
+            if (verificationResult ==
+                PasswordVerificationResult.SuccessRehashNeeded)
+            {
+                user.PasswordHash = _passwordHasher.HashPassword(
+                    user, request.Password);
+
+                await database.StringSetAsync(
+                    $"user:{user.Id}",
+                    JsonSerializer.Serialize(user));
+            }
         }
 
         var token = GenerateJwtToken(user);
@@ -154,8 +209,7 @@ public class AuthController : ControllerBase
 
         return new JwtSecurityTokenHandler().WriteToken(token);
     }
-
-    private static string HashPassword(string password)
+    private static string HashLegacyPassword(string password)
     {
         using var sha256 = SHA256.Create();
 
@@ -165,4 +219,3 @@ public class AuthController : ControllerBase
         return Convert.ToBase64String(hash);
     }
 }
-
